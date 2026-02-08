@@ -1,0 +1,1088 @@
+################################################################################
+# FILE: res://scripts/game.gd
+################################################################################
+extends Node
+signal score_changed(new_score: int)
+var score: int = 0
+
+func _ready() -> void:
+	add_to_group("game")
+
+func add_score(amount: int) -> void:
+	score += amount
+	emit_signal("score_changed", score)
+
+
+################################################################################
+# FILE: res://scripts/game_manager.gd   (SET AS AUTOLOAD: GameManager)
+################################################################################
+extends Node
+
+var master_volume: float = 0.9
+var mouse_sens: float = 0.0022
+
+func _ready() -> void:
+	set_master_volume(master_volume)
+
+func set_master_volume(v: float) -> void:
+	master_volume = clamp(v, 0.0, 1.0)
+	AudioServer.set_bus_volume_db(0, linear_to_db(master_volume))
+
+func quit_game() -> void:
+	get_tree().quit()
+
+
+################################################################################
+# FILE: res://scripts/health.gd
+################################################################################
+extends Node
+signal died
+signal damaged(amount: float, new_health: float)
+
+@export var max_health: float = 100.0
+var health: float
+
+func _ready() -> void:
+	health = max_health
+
+func apply_damage(amount: float) -> void:
+	if health <= 0.0:
+		return
+	health = max(health - amount, 0.0)
+	emit_signal("damaged", amount, health)
+	if health <= 0.0:
+		emit_signal("died")
+
+func heal(amount: float) -> void:
+	if health <= 0.0:
+		return
+	health = min(health + amount, max_health)
+
+
+################################################################################
+# FILE: res://scripts/screenshake.gd
+################################################################################
+extends Node
+@export var trauma_decay: float = 2.2
+@export var max_rot_deg: float = 2.5
+@export var max_offset: float = 0.08
+@export var noise_speed: float = 35.0
+
+var trauma: float = 0.0
+var time_accum: float = 0.0
+
+var _target: Node3D
+var _base_rot: Vector3
+var _base_pos: Vector3
+
+func _ready() -> void:
+	_target = get_parent() as Node3D
+	_base_rot = _target.rotation
+	_base_pos = _target.position
+
+func add_trauma(amount: float) -> void:
+	trauma = clamp(trauma + amount, 0.0, 1.0)
+
+func _process(delta: float) -> void:
+	if trauma <= 0.0:
+		_target.rotation = _base_rot
+		_target.position = _base_pos
+		return
+
+	time_accum += delta * noise_speed
+	trauma = max(trauma - trauma_decay * delta, 0.0)
+	var shake := trauma * trauma
+
+	var rx = sin(time_accum * 1.1) * deg_to_rad(max_rot_deg) * shake
+	var ry = cos(time_accum * 1.7) * deg_to_rad(max_rot_deg) * shake
+	var rz = sin(time_accum * 2.3) * deg_to_rad(max_rot_deg) * 0.5 * shake
+
+	var ox = sin(time_accum * 1.9) * max_offset * shake
+	var oy = cos(time_accum * 2.1) * max_offset * 0.6 * shake
+	var oz = sin(time_accum * 1.3) * max_offset * shake
+
+	_target.rotation = _base_rot + Vector3(rx, ry, rz)
+	_target.position = _base_pos + Vector3(ox, oy, oz)
+
+
+################################################################################
+# FILE: res://scripts/weapon_manager.gd
+################################################################################
+extends Node
+signal weapon_changed(name: String)
+
+@export var weapon_paths: Array[NodePath] = []
+var weapons: Array[Node] = []
+var index: int = 0
+
+func _ready() -> void:
+	for p in weapon_paths:
+		var w = get_node(p)
+		if w:
+			weapons.append(w)
+
+	for i in range(weapons.size()):
+		var active = (i == index)
+		weapons[i].visible = active
+		weapons[i].set_process(active)
+
+	if weapons.size() > 0:
+		emit_signal("weapon_changed", weapons[index].name)
+
+func current_weapon() -> Node:
+	return null if weapons.is_empty() else weapons[index]
+
+func next_weapon() -> void:
+	if weapons.size() <= 1: return
+	_set_weapon((index + 1) % weapons.size())
+
+func prev_weapon() -> void:
+	if weapons.size() <= 1: return
+	_set_weapon((index - 1 + weapons.size()) % weapons.size())
+
+func _set_weapon(i: int) -> void:
+	if i == index: return
+	weapons[index].visible = false
+	weapons[index].set_process(false)
+
+	index = i
+
+	weapons[index].visible = true
+	weapons[index].set_process(true)
+	emit_signal("weapon_changed", weapons[index].name)
+
+
+################################################################################
+# FILE: res://scripts/weapon_base.gd
+################################################################################
+extends Node3D
+class_name WeaponBase
+
+signal fired
+signal ammo_changed(ammo_in_mag: int, reserve: int)
+
+@export var weapon_name: String = "Weapon"
+@export var fire_mode: String = "auto" # "auto", "semi", "burst"
+@export var burst_count: int = 3
+
+@export var fire_rate: float = 10.0
+@export var damage: float = 20.0
+@export var range_m: float = 220.0
+
+@export var mag_size: int = 30
+@export var reserve_ammo: int = 90
+@export var reload_time: float = 1.4
+
+@export var spread_hip: float = 1.6
+@export var spread_ads: float = 0.45
+
+@export var projectile_scene: PackedScene
+@export var projectile_speed: float = 40.0
+@export var use_projectile: bool = false
+
+var ammo_in_mag: int
+var _cooldown := 0.0
+var _reloading := false
+var _reload_t := 0.0
+var _aiming := false
+
+var _burst_left := 0
+var _burst_timer := 0.0
+
+func _ready() -> void:
+	ammo_in_mag = mag_size
+	emit_signal("ammo_changed", ammo_in_mag, reserve_ammo)
+
+func set_aiming(is_aiming: bool) -> void:
+	_aiming = is_aiming
+
+func try_reload() -> void:
+	if _reloading: return
+	if ammo_in_mag >= mag_size: return
+	if reserve_ammo <= 0: return
+	_reloading = true
+	_reload_t = 0.0
+
+func _finish_reload() -> void:
+	_reloading = false
+	var need = mag_size - ammo_in_mag
+	var take = min(need, reserve_ammo)
+	reserve_ammo -= take
+	ammo_in_mag += take
+	emit_signal("ammo_changed", ammo_in_mag, reserve_ammo)
+
+func can_fire(is_pressed: bool, just_pressed: bool) -> bool:
+	if _reloading: return false
+	if _cooldown > 0.0: return false
+	if ammo_in_mag <= 0:
+		try_reload()
+		return false
+
+	match fire_mode:
+		"auto":  return is_pressed
+		"semi":  return just_pressed
+		"burst": return just_pressed
+		_:       return is_pressed
+
+func trigger_fire() -> void:
+	if fire_mode == "burst":
+		_burst_left = burst_count
+		_burst_timer = 0.0
+		return
+	_fire_one()
+
+func _process(delta: float) -> void:
+	_cooldown = max(_cooldown - delta, 0.0)
+
+	if _reloading:
+		_reload_t += delta
+		if _reload_t >= reload_time:
+			_finish_reload()
+
+	if Input.is_action_just_pressed("reload"):
+		try_reload()
+
+	if _burst_left > 0:
+		_burst_timer -= delta
+		if _burst_timer <= 0.0:
+			_burst_timer = 0.08
+			_fire_one()
+			_burst_left -= 1
+
+func _fire_one() -> void:
+	if _cooldown > 0.0 or _reloading: return
+	if ammo_in_mag <= 0:
+		try_reload()
+		return
+
+	_cooldown = 1.0 / fire_rate
+	ammo_in_mag -= 1
+	emit_signal("ammo_changed", ammo_in_mag, reserve_ammo)
+	emit_signal("fired")
+
+	if use_projectile and projectile_scene:
+		_spawn_projectile()
+	else:
+		_hitscan()
+
+func _hitscan() -> void:
+	var cam := _get_camera()
+	if cam == null: return
+
+	var spread = spread_ads if _aiming else spread_hip
+	var dir = -cam.global_transform.basis.z
+
+	var yaw = deg_to_rad(randf_range(-spread, spread))
+	var pitch = deg_to_rad(randf_range(-spread, spread))
+	dir = (Basis(Vector3.UP, yaw) * Basis(Vector3.RIGHT, pitch) * dir).normalized()
+
+	var from = cam.global_transform.origin
+	var to = from + dir * range_m
+
+	var hit = get_world_3d().direct_space_state.intersect_ray(
+		PhysicsRayQueryParameters3D.create(from, to)
+	)
+	if hit.is_empty(): return
+	_apply_damage(hit)
+
+func _apply_damage(hit: Dictionary) -> void:
+	var c = hit.collider
+	if c == null: return
+
+	if c.has_node("Health"):
+		var h = c.get_node("Health")
+		if h and h.has_method("apply_damage"):
+			h.apply_damage(damage)
+			_hitmarker()
+			return
+
+	if c.has_method("apply_damage"):
+		c.apply_damage(damage)
+		_hitmarker()
+
+func _spawn_projectile() -> void:
+	var cam := _get_camera()
+	if cam == null: return
+	var p = projectile_scene.instantiate() as Node3D
+	get_tree().current_scene.add_child(p)
+
+	var origin = cam.global_transform.origin + (-cam.global_transform.basis.z * 0.6)
+	p.global_transform.origin = origin
+
+	if p.has_method("launch"):
+		p.launch(-cam.global_transform.basis.z, projectile_speed, damage)
+
+func _hitmarker() -> void:
+	var hud = get_tree().get_first_node_in_group("hud")
+	if hud and hud.has_method("show_hitmarker"):
+		hud.show_hitmarker()
+
+func _get_camera() -> Camera3D:
+	var player = get_tree().get_first_node_in_group("player")
+	if player and player.has_node("CameraPivot/Camera3D"):
+		return player.get_node("CameraPivot/Camera3D") as Camera3D
+	return null
+
+
+################################################################################
+# FILE: res://scripts/weapon_blaster.gd
+################################################################################
+extends WeaponBase
+func _ready() -> void:
+	weapon_name = "Blaster"
+	fire_mode = "auto"
+	fire_rate = 12.0
+	damage = 18.0
+	spread_hip = 1.3
+	spread_ads = 0.35
+	mag_size = 36
+	reserve_ammo = 144
+	reload_time = 1.35
+	super._ready()
+
+
+################################################################################
+# FILE: res://scripts/weapon_burst.gd
+################################################################################
+extends WeaponBase
+func _ready() -> void:
+	weapon_name = "Burst"
+	fire_mode = "burst"
+	burst_count = 3
+	fire_rate = 7.5
+	damage = 20.0
+	spread_hip = 1.1
+	spread_ads = 0.25
+	mag_size = 27
+	reserve_ammo = 108
+	reload_time = 1.55
+	super._ready()
+
+
+################################################################################
+# FILE: res://scripts/weapon_shotgun.gd
+################################################################################
+extends WeaponBase
+@export var pellets: int = 8
+
+func _ready() -> void:
+	weapon_name = "Shotgun"
+	fire_mode = "semi"
+	fire_rate = 1.6
+	damage = 10.0
+	range_m = 45.0
+	spread_hip = 6.0
+	spread_ads = 3.0
+	mag_size = 8
+	reserve_ammo = 40
+	reload_time = 1.9
+	super._ready()
+
+func _fire_one() -> void:
+	if _cooldown > 0.0 or _reloading: return
+	if ammo_in_mag <= 0:
+		try_reload()
+		return
+
+	_cooldown = 1.0 / fire_rate
+	ammo_in_mag -= 1
+	emit_signal("ammo_changed", ammo_in_mag, reserve_ammo)
+	emit_signal("fired")
+
+	for i in range(pellets):
+		_hitscan()
+
+
+################################################################################
+# FILE: res://scripts/weapon_rocket.gd
+################################################################################
+extends WeaponBase
+func _ready() -> void:
+	weapon_name = "Rocket"
+	fire_mode = "semi"
+	fire_rate = 1.1
+	damage = 70.0
+	use_projectile = true
+	projectile_speed = 28.0
+	spread_hip = 0.4
+	spread_ads = 0.15
+	mag_size = 4
+	reserve_ammo = 16
+	reload_time = 2.0
+	super._ready()
+
+
+################################################################################
+# FILE: res://scripts/projectile.gd   (Rocket projectile with AoE)
+################################################################################
+extends Node3D
+
+@export var life: float = 4.0
+@export var explosion_radius: float = 4.5
+@export var knockback: float = 10.0
+
+var _vel: Vector3
+var _damage: float = 60.0
+var _t: float = 0.0
+
+@onready var area: Area3D = $Area3D
+
+func launch(dir: Vector3, speed: float, damage: float) -> void:
+	_vel = dir.normalized() * speed
+	_damage = damage
+
+func _physics_process(delta: float) -> void:
+	_t += delta
+	if _t >= life:
+		_explode()
+		return
+
+	global_transform.origin += _vel * delta
+
+	var space = get_world_3d().direct_space_state
+	var from = global_transform.origin
+	var to = from + _vel.normalized() * 0.6
+	var hit = space.intersect_ray(PhysicsRayQueryParameters3D.create(from, to))
+	if not hit.is_empty():
+		global_transform.origin = hit.position
+		_explode()
+
+func _explode() -> void:
+	var bodies = area.get_overlapping_bodies()
+	for b in bodies:
+		var dist = global_transform.origin.distance_to(b.global_transform.origin)
+		var t = clamp(1.0 - (dist / explosion_radius), 0.0, 1.0)
+		var dmg = _damage * t
+
+		if b.has_node("Health"):
+			var h = b.get_node("Health")
+			if h and h.has_method("apply_damage"):
+				h.apply_damage(dmg)
+
+		if b is CharacterBody3D:
+			var dir = (b.global_transform.origin - global_transform.origin).normalized()
+			b.velocity += dir * knockback * t
+
+	queue_free()
+
+
+################################################################################
+# FILE: res://scripts/grenade.gd
+################################################################################
+extends Node3D
+
+@export var fuse: float = 1.6
+@export var explosion_radius: float = 5.0
+@export var damage: float = 55.0
+@export var knockback: float = 12.0
+@export var gravity: float = 18.0
+@export var bounce: float = 0.45
+
+@onready var area: Area3D = $Area3D
+var vel: Vector3
+var t: float = 0.0
+
+func lob(from: Vector3, dir: Vector3, speed: float) -> void:
+	global_transform.origin = from
+	vel = dir.normalized() * speed + Vector3.UP * (speed * 0.35)
+
+func _physics_process(delta: float) -> void:
+	t += delta
+	if t >= fuse:
+		explode()
+		return
+
+	vel.y -= gravity * delta
+	var next_pos = global_transform.origin + vel * delta
+
+	var space = get_world_3d().direct_space_state
+	var hit = space.intersect_ray(PhysicsRayQueryParameters3D.create(global_transform.origin, next_pos))
+	if not hit.is_empty():
+		global_transform.origin = hit.position
+		var n: Vector3 = hit.normal
+		vel = vel.bounce(n) * bounce
+	else:
+		global_transform.origin = next_pos
+
+func explode() -> void:
+	for b in area.get_overlapping_bodies():
+		var dist = global_transform.origin.distance_to(b.global_transform.origin)
+		var factor = clamp(1.0 - dist / explosion_radius, 0.0, 1.0)
+		var dmg = damage * factor
+
+		if b.has_node("Health"):
+			var h = b.get_node("Health")
+			if h and h.has_method("apply_damage"):
+				h.apply_damage(dmg)
+
+		if b is CharacterBody3D:
+			var dir = (b.global_transform.origin - global_transform.origin).normalized()
+			b.velocity += dir * knockback * factor
+
+	queue_free()
+
+
+################################################################################
+# FILE: res://scripts/melee.gd   (attach to Player root; needs MeleeArea)
+################################################################################
+extends Node
+@export var melee_damage: float = 35.0
+@export var melee_cooldown: float = 0.55
+
+@onready var melee_area: Area3D = $"../CameraPivot/MeleeArea"
+var cd: float = 0.0
+
+func _process(delta: float) -> void:
+	cd = max(cd - delta, 0.0)
+	if Input.is_action_just_pressed("melee") and cd <= 0.0:
+		cd = melee_cooldown
+		do_melee()
+
+func do_melee() -> void:
+	for b in melee_area.get_overlapping_bodies():
+		if b.has_node("Health"):
+			var h = b.get_node("Health")
+			if h and h.has_method("apply_damage"):
+				h.apply_damage(melee_damage)
+
+
+################################################################################
+# FILE: res://scripts/player.gd  (INTEGRATED: movement + weapon firing + grenades)
+################################################################################
+extends CharacterBody3D
+
+@export var mouse_sensitivity: float = 0.0022
+
+@export var walk_speed: float = 6.0
+@export var sprint_speed: float = 9.5
+@export var crouch_speed: float = 3.6
+
+@export var jump_velocity: float = 5.2
+@export var gravity: float = 18.0
+@export var accel_ground: float = 18.0
+@export var accel_air: float = 6.0
+@export var friction: float = 10.0
+
+@export var stand_height: float = 1.6
+@export var crouch_height: float = 1.05
+@export var crouch_lerp: float = 12.0
+
+@export var fov_default: float = 75.0
+@export var fov_sprint: float = 82.0
+@export var fov_lerp: float = 10.0
+
+@export var grenade_scene: PackedScene
+@export var grenade_speed: float = 18.0
+@export var grenade_cooldown: float = 1.25
+
+@onready var cam_pivot: Node3D = $CameraPivot
+@onready var cam: Camera3D = $CameraPivot/Camera3D
+@onready var screenshake: Node = $CameraPivot/ScreenShake
+@onready var weapon_manager: Node = $CameraPivot/WeaponRig/WeaponManager
+@onready var health: Node = $Health
+
+var _yaw: float = 0.0
+var _pitch: float = 0.0
+var _crouching: bool = false
+var _gren_cd: float = 0.0
+
+func _ready() -> void:
+	add_to_group("player")
+	if Engine.has_singleton("GameManager"):
+		mouse_sensitivity = GameManager.mouse_sens
+	Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
+	cam.fov = fov_default
+
+func _unhandled_input(event: InputEvent) -> void:
+	if event is InputEventMouseMotion:
+		_yaw -= event.relative.x * mouse_sensitivity
+		_pitch -= event.relative.y * mouse_sensitivity
+		_pitch = clamp(_pitch, deg_to_rad(-89), deg_to_rad(89))
+		rotation.y = _yaw
+		cam_pivot.rotation.x = _pitch
+
+	if event.is_action_pressed("ui_cancel"):
+		var mode = Input.get_mouse_mode()
+		Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE if mode == Input.MOUSE_MODE_CAPTURED else Input.MOUSE_MODE_CAPTURED)
+
+func _process(delta: float) -> void:
+	# weapon switching
+	if Input.is_action_just_pressed("next_weapon") and weapon_manager:
+		weapon_manager.next_weapon()
+	if Input.is_action_just_pressed("prev_weapon") and weapon_manager:
+		weapon_manager.prev_weapon()
+
+	# grenades
+	_gren_cd = max(_gren_cd - delta, 0.0)
+	if Input.is_action_just_pressed("grenade") and grenade_scene and _gren_cd <= 0.0:
+		_throw_grenade()
+		_gren_cd = grenade_cooldown
+
+	# aiming + firing
+	var aiming = Input.is_action_pressed("aim")
+	var w = weapon_manager.current_weapon() if weapon_manager else null
+	if w and w.has_method("set_aiming"):
+		w.set_aiming(aiming)
+
+	if w and w.has_method("can_fire") and w.has_method("trigger_fire"):
+		var pressed = Input.is_action_pressed("fire")
+		var just_pressed = Input.is_action_just_pressed("fire")
+		if w.can_fire(pressed, just_pressed):
+			w.trigger_fire()
+
+func _physics_process(delta: float) -> void:
+	if not is_on_floor():
+		velocity.y -= gravity * delta
+
+	_crouching = Input.is_action_pressed("crouch")
+	var target_h = crouch_height if _crouching else stand_height
+	cam.position.y = lerp(cam.position.y, target_h, 1.0 - exp(-crouch_lerp * delta))
+
+	var input_vec = Vector2(
+		Input.get_action_strength("move_right") - Input.get_action_strength("move_left"),
+		Input.get_action_strength("move_forward") - Input.get_action_strength("move_backward")
+	).normalized()
+
+	var forward = -global_transform.basis.z
+	var right = global_transform.basis.x
+	var wish_dir = (right * input_vec.x + forward * input_vec.y).normalized()
+
+	var sprinting = Input.is_action_pressed("sprint") and not _crouching and input_vec.y > 0.1
+	var speed = walk_speed
+	if _crouching:
+		speed = crouch_speed
+	elif sprinting:
+		speed = sprint_speed
+
+	var accel = accel_ground if is_on_floor() else accel_air
+	var target_vel = wish_dir * speed
+	velocity.x = lerp(velocity.x, target_vel.x, 1.0 - exp(-accel * delta))
+	velocity.z = lerp(velocity.z, target_vel.z, 1.0 - exp(-accel * delta))
+
+	if is_on_floor() and input_vec.length() < 0.01:
+		velocity.x = lerp(velocity.x, 0.0, 1.0 - exp(-friction * delta))
+		velocity.z = lerp(velocity.z, 0.0, 1.0 - exp(-friction * delta))
+
+	if Input.is_action_just_pressed("jump") and is_on_floor() and not _crouching:
+		velocity.y = jump_velocity
+		if screenshake:
+			screenshake.add_trauma(0.15)
+
+	move_and_slide()
+
+	var target_fov = fov_sprint if sprinting else fov_default
+	cam.fov = lerp(cam.fov, target_fov, 1.0 - exp(-fov_lerp * delta))
+
+func _throw_grenade() -> void:
+	var g = grenade_scene.instantiate() as Node3D
+	get_tree().current_scene.add_child(g)
+	var from = cam.global_transform.origin + (-cam.global_transform.basis.z * 0.6)
+	var dir = -cam.global_transform.basis.z
+	if g.has_method("lob"):
+		g.lob(from, dir, grenade_speed)
+
+
+################################################################################
+# FILE: res://scripts/enemy.gd  (Better AI)
+################################################################################
+extends CharacterBody3D
+
+enum State { IDLE, PATROL, INVESTIGATE, CHASE, STRAFE, ATTACK, RETREAT }
+
+@export var gravity: float = 18.0
+@export var walk_speed: float = 3.8
+@export var run_speed: float = 5.6
+@export var accel: float = 10.0
+
+@export var vision_range: float = 26.0
+@export var vision_fov_deg: float = 115.0
+@export var attack_range: float = 18.0
+@export var ideal_range: float = 12.0
+@export var retreat_threshold: float = 20.0
+
+@export var fire_rate: float = 3.0
+@export var damage: float = 10.0
+@export var strafe_time_min: float = 0.7
+@export var strafe_time_max: float = 1.4
+
+@onready var nav: NavigationAgent3D = $NavAgent
+@onready var health: Node = $Health
+
+var state: State = State.PATROL
+var player: Node3D
+var cooldown: float = 0.0
+
+var strafe_dir: float = 1.0
+var strafe_t: float = 0.0
+var last_seen_pos: Vector3
+var has_los: bool = false
+
+func _ready() -> void:
+	add_to_group("enemy")
+	player = get_tree().get_first_node_in_group("player") as Node3D
+	health.died.connect(_on_died)
+	health.damaged.connect(_on_damaged)
+	_pick_patrol_point()
+
+func _physics_process(delta: float) -> void:
+	if not is_on_floor():
+		velocity.y -= gravity * delta
+	cooldown = max(cooldown - delta, 0.0)
+
+	if player:
+		_sense_player()
+
+	match state:
+		State.IDLE:         _idle(delta)
+		State.PATROL:       _patrol(delta)
+		State.INVESTIGATE:  _investigate(delta)
+		State.CHASE:        _chase(delta)
+		State.STRAFE:       _strafe(delta)
+		State.ATTACK:       _attack(delta)
+		State.RETREAT:      _retreat(delta)
+
+	move_and_slide()
+
+func _sense_player() -> void:
+	var to_p = player.global_transform.origin - global_transform.origin
+	var dist = to_p.length()
+	if dist > vision_range:
+		has_los = false
+		return
+
+	var forward = -global_transform.basis.z
+	var ang = rad_to_deg(acos(clamp(forward.normalized().dot(to_p.normalized()), -1.0, 1.0)))
+	if ang > vision_fov_deg * 0.5:
+		has_los = false
+		return
+
+	var space = get_world_3d().direct_space_state
+	var from = global_transform.origin + Vector3.UP * 1.4
+	var to = player.global_transform.origin + Vector3.UP * 1.2
+	var hit = space.intersect_ray(PhysicsRayQueryParameters3D.create(from, to))
+	has_los = hit.is_empty() or hit.collider == player
+
+	if has_los:
+		last_seen_pos = player.global_transform.origin
+
+func _idle(delta: float) -> void:
+	velocity.x = lerp(velocity.x, 0.0, 1.0 - exp(-6.0 * delta))
+	velocity.z = lerp(velocity.z, 0.0, 1.0 - exp(-6.0 * delta))
+	if has_los:
+		state = State.CHASE
+
+func _pick_patrol_point() -> void:
+	var origin = global_transform.origin
+	var p = origin + Vector3(randf_range(-10, 10), 0, randf_range(-10, 10))
+	nav.target_position = p
+
+func _patrol(delta: float) -> void:
+	if has_los:
+		state = State.CHASE
+		return
+	if nav.is_navigation_finished():
+		_pick_patrol_point()
+	_move_toward(nav.get_next_path_position(), walk_speed, delta)
+
+func _investigate(delta: float) -> void:
+	nav.target_position = last_seen_pos
+	if has_los:
+		state = State.CHASE
+		return
+	if nav.is_navigation_finished():
+		state = State.PATROL
+		return
+	_move_toward(nav.get_next_path_position(), walk_speed, delta)
+
+func _chase(delta: float) -> void:
+	if not player:
+		state = State.PATROL
+		return
+
+	var dist = global_transform.origin.distance_to(player.global_transform.origin)
+	if not has_los:
+		state = State.INVESTIGATE
+		return
+
+	if dist < retreat_threshold:
+		state = State.RETREAT
+		return
+
+	if dist <= attack_range:
+		state = State.STRAFE
+		strafe_t = randf_range(strafe_time_min, strafe_time_max)
+		strafe_dir = 1.0 if randf() > 0.5 else -1.0
+		return
+
+	nav.target_position = player.global_transform.origin
+	_move_toward(nav.get_next_path_position(), run_speed, delta)
+	_face_player()
+
+func _strafe(delta: float) -> void:
+	if not player:
+		state = State.PATROL
+		return
+	if not has_los:
+		state = State.INVESTIGATE
+		return
+
+	var dist = global_transform.origin.distance_to(player.global_transform.origin)
+	if dist > attack_range * 1.15:
+		state = State.CHASE
+		return
+	if dist < retreat_threshold:
+		state = State.RETREAT
+		return
+
+	strafe_t -= delta
+	_face_player()
+
+	var to_p = (player.global_transform.origin - global_transform.origin)
+	to_p.y = 0
+	var right = to_p.normalized().cross(Vector3.UP) * strafe_dir
+	var forward = to_p.normalized()
+
+	var keep = 0.0
+	if dist > ideal_range + 2.0: keep = 0.6
+	elif dist < ideal_range - 2.0: keep = -0.6
+
+	var move_dir = (right + forward * keep).normalized()
+	_apply_move(move_dir, walk_speed, delta)
+
+	state = State.ATTACK
+	if strafe_t <= 0.0:
+		state = State.CHASE
+
+func _attack(delta: float) -> void:
+	if not player:
+		state = State.PATROL
+		return
+	if not has_los:
+		state = State.INVESTIGATE
+		return
+
+	_face_player()
+	if cooldown <= 0.0:
+		cooldown = 1.0 / fire_rate
+		_fire_hitscan()
+	state = State.STRAFE
+
+func _retreat(delta: float) -> void:
+	if not player:
+		state = State.PATROL
+		return
+	var to_p = (player.global_transform.origin - global_transform.origin)
+	to_p.y = 0
+	var away = (-to_p).normalized()
+	_apply_move(away, run_speed, delta)
+	_face_player()
+	if global_transform.origin.distance_to(player.global_transform.origin) >= ideal_range:
+		state = State.STRAFE
+
+func _fire_hitscan() -> void:
+	var from = global_transform.origin + Vector3.UP * 1.4
+	var to = player.global_transform.origin + Vector3.UP * 1.2
+	var space = get_world_3d().direct_space_state
+	var hit = space.intersect_ray(PhysicsRayQueryParameters3D.create(from, to))
+	if not hit.is_empty() and hit.collider == player:
+		if player.has_node("Health"):
+			var h = player.get_node("Health")
+			if h and h.has_method("apply_damage"):
+				h.apply_damage(damage)
+
+func _move_toward(target: Vector3, speed: float, delta: float) -> void:
+	var dir = (target - global_transform.origin)
+	dir.y = 0
+	if dir.length() < 0.05:
+		velocity.x = lerp(velocity.x, 0.0, 1.0 - exp(-accel * delta))
+		velocity.z = lerp(velocity.z, 0.0, 1.0 - exp(-accel * delta))
+		return
+	_apply_move(dir.normalized(), speed, delta)
+
+func _apply_move(dir: Vector3, speed: float, delta: float) -> void:
+	var target_vel = dir * speed
+	velocity.x = lerp(velocity.x, target_vel.x, 1.0 - exp(-accel * delta))
+	velocity.z = lerp(velocity.z, target_vel.z, 1.0 - exp(-accel * delta))
+
+func _face_player() -> void:
+	if not player: return
+	var p = player.global_transform.origin
+	p.y = global_transform.origin.y
+	look_at(p, Vector3.UP)
+
+func _on_damaged(_amt: float, _new_hp: float) -> void:
+	state = State.STRAFE if has_los else State.INVESTIGATE
+
+func _on_died() -> void:
+	var game = get_tree().get_first_node_in_group("game")
+	if game and game.has_method("add_score"):
+		game.add_score(10)
+	queue_free()
+
+
+################################################################################
+# FILE: res://scripts/hud.gd
+################################################################################
+extends CanvasLayer
+
+@onready var hitmarker: Label = $HitMarker
+@onready var ammo_label: Label = $AmmoLabel
+@onready var health_label: Label = $HealthLabel
+@onready var score_label: Label = $ScoreLabel
+
+var _hit_t: float = 0.0
+
+func _ready() -> void:
+	add_to_group("hud")
+	hitmarker.visible = false
+
+func show_hitmarker() -> void:
+	hitmarker.visible = true
+	_hit_t = 0.12
+
+func _process(delta: float) -> void:
+	if _hit_t > 0.0:
+		_hit_t -= delta
+		if _hit_t <= 0.0:
+			hitmarker.visible = false
+
+	var player = get_tree().get_first_node_in_group("player")
+	if player:
+		if player.has_node("Health"):
+			var h = player.get_node("Health")
+			health_label.text = "HP: %d" % int(h.health)
+		else:
+			health_label.text = "HP: 100"
+
+		if player.has_node("CameraPivot/WeaponRig/WeaponManager"):
+			var wm = player.get_node("CameraPivot/WeaponRig/WeaponManager")
+			var w = wm.current_weapon() if wm else null
+			if w and "ammo_in_mag" in w and "reserve_ammo" in w:
+				ammo_label.text = "Ammo: %d / %d" % [w.ammo_in_mag, w.reserve_ammo]
+			else:
+				ammo_label.text = "Ammo: -"
+
+	var game = get_tree().get_first_node_in_group("game")
+	if game:
+		score_label.text = "Score: %d" % game.score
+
+
+################################################################################
+# FILE: res://scripts/menu_main.gd
+################################################################################
+extends Control
+@export var game_scene: String = "res://scenes/Main.tscn"
+@export var settings_scene: String = "res://scenes/menus/SettingsMenu.tscn"
+
+func _ready() -> void:
+	$VBoxContainer/Play.pressed.connect(func(): get_tree().change_scene_to_file(game_scene))
+	$VBoxContainer/Settings.pressed.connect(func(): get_tree().change_scene_to_file(settings_scene))
+	$VBoxContainer/Quit.pressed.connect(func(): GameManager.quit_game())
+
+
+################################################################################
+# FILE: res://scripts/menu_pause.gd
+################################################################################
+extends Control
+@export var main_menu_scene: String = "res://scenes/menus/MainMenu.tscn"
+@export var settings_scene: String = "res://scenes/menus/SettingsMenu.tscn"
+
+func _ready() -> void:
+	visible = false
+	$Panel/VBoxContainer/Resume.pressed.connect(_resume)
+	$Panel/VBoxContainer/Settings.pressed.connect(func():
+		get_tree().paused = false
+		get_tree().change_scene_to_file(settings_scene)
+	)
+	$Panel/VBoxContainer/MainMenu.pressed.connect(func():
+		get_tree().paused = false
+		get_tree().change_scene_to_file(main_menu_scene)
+	)
+
+func _unhandled_input(event: InputEvent) -> void:
+	if event.is_action_pressed("ui_cancel"):
+		if visible: _resume()
+		else: _pause()
+
+func _pause() -> void:
+	visible = true
+	get_tree().paused = true
+	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
+
+func _resume() -> void:
+	visible = false
+	get_tree().paused = false
+	Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
+
+
+################################################################################
+# FILE: res://scripts/menu_settings.gd
+################################################################################
+extends Control
+@export var back_scene: String = "res://scenes/menus/MainMenu.tscn"
+
+func _ready() -> void:
+	var vol = $VBoxContainer/Volume
+	vol.min_value = 0
+	vol.max_value = 1
+	vol.step = 0.01
+	vol.value = GameManager.master_volume
+	vol.value_changed.connect(func(v): GameManager.set_master_volume(v))
+
+	var ms = $VBoxContainer/MouseSens
+	ms.min_value = 0.0008
+	ms.max_value = 0.0040
+	ms.step = 0.0001
+	ms.value = GameManager.mouse_sens
+	ms.value_changed.connect(func(v): GameManager.mouse_sens = v)
+
+	$VBoxContainer/Back.pressed.connect(func(): get_tree().change_scene_to_file(back_scene))
+
+
+################################################################################
+# FILE: res://shaders/toon.gdshader   (Cartoony toon lighting)
+################################################################################
+shader_type spatial;
+render_mode specular_schlick_ggx;
+
+uniform vec4 albedo : source_color = vec4(0.9, 0.9, 0.9, 1.0);
+uniform float shade_steps = 4.0;
+uniform float rim_strength = 0.35;
+uniform float rim_power = 2.2;
+uniform float spec_strength = 0.25;
+
+void fragment() {
+	ALBEDO = albedo.rgb;
+	SPECULAR = spec_strength;
+	ROUGHNESS = 0.55;
+}
+
+void light() {
+	float ndl = max(dot(NORMAL, LIGHT), 0.0);
+	float stepped = floor(ndl * shade_steps) / max(shade_steps - 1.0, 1.0);
+
+	float rim = pow(1.0 - max(dot(NORMAL, VIEW), 0.0), rim_power) * rim_strength;
+
+	vec3 lit = ALBEDO * (stepped * LIGHT_COLOR);
+	lit += ALBEDO * rim;
+
+	DIFFUSE_LIGHT += lit;
+}
+Player (CharacterBody3D)  [player.gd]
+  Health (Node)           [health.gd]
+  CameraPivot (Node3D)
+    Camera3D
+    ScreenShake (Node)    [screenshake.gd]
+    MeleeArea (Area3D)    (CollisionShape3D inside)
+    WeaponRig (Node3D)
+      WeaponManager (Node) [weapon_manager.gd]
+        Blaster (Node3D)  [weapon_blaster.gd]
+        Burst (Node3D)    [weapon_burst.gd]
+        Shotgun (Node3D)  [weapon_shotgun.gd]
+        Rocket (Node3D)   [weapon_rocket.gd]  (set projectile_scene to Rocket.tscn)
+Rocket (Node3D) [projectile.gd]
+  Area3D
+    CollisionShape3D (Sphere)
+Grenade (Node3D) [grenade.gd]
+  Area3D
+    CollisionShape3D (Sphere)
